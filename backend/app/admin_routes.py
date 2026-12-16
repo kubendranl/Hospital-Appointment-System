@@ -2,9 +2,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy import func, cast, String
+from sqlalchemy import func, cast, String, or_
 import re
 from datetime import date, datetime, time
+from zoneinfo import ZoneInfo
 
 from .database import get_db
 from .models import User, Role, Department, Patient, Receptionist, Appointment, AppointmentStatus, TimeSlot, UserLeave, DoctorSchedule, Consultation, Cancellation, CheckIn, Prescription, PrescriptionItem
@@ -84,7 +85,7 @@ def find_role(db, role_name):
 class DoctorCreate(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     email: EmailStr
-    password: str = Field(min_length=8, max_length=128)
+    password: str = Field(min_length=6, max_length=128)
     phone: str = Field(min_length=10, max_length=10)
     department_id: int
 
@@ -592,7 +593,7 @@ def delete_user(
 class ReceptionistCreate(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     email: EmailStr
-    password: str = Field(min_length=8, max_length=128)
+    password: str = Field(min_length=6, max_length=128)
     phone: str = Field(min_length=10, max_length=10)
     employee_code: str = Field(min_length=2, max_length=50)
     joining_date: date | None = None
@@ -1170,6 +1171,31 @@ def list_departments(
     return result
 
 
+@router.get("/reception/departments")
+def list_reception_departments(
+    search: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    receptionist: User = Depends(require_role("Receptionist"))
+):
+    """Return department choices needed by the receptionist booking workflow."""
+    query = db.query(Department)
+
+    if search and search.strip():
+        query = query.filter(
+            Department.department_name.ilike(f"%{search.strip()}%")
+        )
+
+    departments = query.order_by(Department.department_name.asc()).all()
+
+    return [
+        {
+            "department_id": department.department_id,
+            "department_name": department.department_name
+        }
+        for department in departments
+    ]
+
+
 @router.post("/departments", status_code=201)
 def create_department(
     data: DepartmentCreate,
@@ -1480,6 +1506,8 @@ def list_my_doctor_leaves(
             "leave_id": leave.leave_id,
             "from_date": leave.from_date.isoformat(),
             "to_date": leave.to_date.isoformat(),
+            "from_time": leave.from_time.strftime("%H:%M") if getattr(leave, "from_time", None) else None,
+            "to_time": leave.to_time.strftime("%H:%M") if getattr(leave, "to_time", None) else None,
             "reason": leave.reason,
             "status": leave.status,
             "approved_by": approver.name if approver else None
@@ -1534,13 +1562,251 @@ def cancel_my_doctor_leave(
         UserLeave.leave_id == leave_id,
         UserLeave.user_id == doctor.user_id
     ).first()
+
     if not leave:
         raise HTTPException(status_code=404, detail="Leave request not found.")
-    if (leave.status or "").lower() != "pending":
-        raise HTTPException(status_code=409, detail="Only pending leave requests can be cancelled.")
-    db.delete(leave)
+
+    current_status = (leave.status or "").strip().lower()
+    if current_status not in {"pending", "approved"}:
+        raise HTTPException(
+            status_code=409,
+            detail="Only pending or approved leave requests can be cancelled."
+        )
+
+    # Keep the record for history; cancelled leave no longer blocks availability.
+    leave.status = "Cancelled"
     db.commit()
-    return {"message": "Pending leave request cancelled."}
+    db.refresh(leave)
+
+    return {
+        "message": "Leave cancelled successfully.",
+        "leave_id": leave.leave_id,
+        "status": leave.status
+    }
+
+# =====================================================
+# ADMIN DATE-BASED DOCTOR AVAILABILITY PUBLISHING
+# =====================================================
+
+from datetime import timedelta
+
+class AdminDateAvailabilityCreate(BaseModel):
+    doctor_id: int = Field(gt=0)
+    slot_date: date
+    start_time: time
+    end_time: time
+    slot_duration: int = Field(ge=5, le=240)
+
+
+@router.post("/availability", status_code=201)
+def admin_publish_doctor_availability(
+    payload: AdminDateAvailabilityCreate,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_role("Admin"))
+):
+    """Publish date-specific slots. Patient and Receptionist read these same TimeSlot rows."""
+    india_now = datetime.now(ZoneInfo("Asia/Kolkata"))
+    if payload.slot_date < india_now.date():
+        raise HTTPException(status_code=400, detail="Availability date cannot be in the past.")
+    if payload.end_time <= payload.start_time:
+        raise HTTPException(status_code=400, detail="End time must be later than start time.")
+
+    total_minutes = int((datetime.combine(payload.slot_date, payload.end_time) - datetime.combine(payload.slot_date, payload.start_time)).total_seconds() // 60)
+    if total_minutes < payload.slot_duration or total_minutes % payload.slot_duration:
+        raise HTTPException(status_code=400, detail="The working time must divide evenly into the selected slot duration.")
+    if payload.slot_date == india_now.date() and payload.start_time <= india_now.time().replace(tzinfo=None):
+        raise HTTPException(status_code=400, detail="For today, choose a start time in the future.")
+
+    doctor_role = find_role(db, "Doctor")
+    doctor = db.query(User).filter(
+        User.user_id == payload.doctor_id,
+        User.role_id == (doctor_role.role_id if doctor_role else -1),
+        User.is_active.is_(True)
+    ).first()
+    if not doctor:
+        raise HTTPException(status_code=404, detail="Active doctor not found.")
+
+    active_leaves = db.query(UserLeave).filter(
+        UserLeave.user_id == doctor.user_id,
+        func.lower(UserLeave.status).in_(["pending", "approved"]),
+        UserLeave.from_date <= payload.slot_date,
+        UserLeave.to_date >= payload.slot_date
+    ).all()
+    for leave in active_leaves:
+        leave_from = getattr(leave, "from_time", None)
+        leave_to = getattr(leave, "to_time", None)
+        if leave_from is None or leave_to is None or (payload.start_time < leave_to and payload.end_time > leave_from):
+            raise HTTPException(status_code=409, detail="Cannot publish availability during the doctor's leave period.")
+
+    day_name = payload.slot_date.strftime("%A")
+    schedule = db.query(DoctorSchedule).filter(
+        DoctorSchedule.doctor_id == doctor.user_id,
+        func.lower(DoctorSchedule.working_day) == day_name.lower(),
+        DoctorSchedule.start_time == payload.start_time,
+        DoctorSchedule.end_time == payload.end_time,
+        DoctorSchedule.slot_duration == payload.slot_duration
+    ).first()
+    if not schedule:
+        schedule = DoctorSchedule(
+            doctor_id=doctor.user_id,
+            working_day=day_name,
+            start_time=payload.start_time,
+            end_time=payload.end_time,
+            slot_duration=payload.slot_duration
+        )
+        db.add(schedule)
+        db.flush()
+
+    created = 0
+    current = datetime.combine(payload.slot_date, payload.start_time)
+    end_dt = datetime.combine(payload.slot_date, payload.end_time)
+    while current + timedelta(minutes=payload.slot_duration) <= end_dt:
+        slot_start = current.time()
+        slot_end = (current + timedelta(minutes=payload.slot_duration)).time()
+        exists = db.query(TimeSlot).filter(
+            TimeSlot.schedule_id == schedule.schedule_id,
+            TimeSlot.slot_date == payload.slot_date,
+            TimeSlot.start_time == slot_start
+        ).first()
+        if not exists:
+            db.add(TimeSlot(
+                schedule_id=schedule.schedule_id,
+                slot_date=payload.slot_date,
+                start_time=slot_start,
+                end_time=slot_end,
+                is_available=True
+            ))
+            created += 1
+        current += timedelta(minutes=payload.slot_duration)
+
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Some slots already exist. Refresh and check the published availability.")
+
+    return {
+        "message": "Doctor availability published successfully. Slots are now shared with Receptionist and Patient booking.",
+        "doctor_id": doctor.user_id,
+        "doctor_name": doctor.name,
+        "slot_date": payload.slot_date.isoformat(),
+        "created_slots": created
+    }
+
+
+class AdminDateAvailabilityUpdate(BaseModel):
+    doctor_id: int = Field(gt=0)
+    slot_date: date
+    start_time: time
+    end_time: time
+
+
+@router.get("/availability")
+def list_admin_date_availability(
+    search: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_role("Admin"))
+):
+    """List date-specific slots published for doctors, including booking state."""
+    india_today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    query = (
+        db.query(TimeSlot, DoctorSchedule, User)
+        .join(DoctorSchedule, TimeSlot.schedule_id == DoctorSchedule.schedule_id)
+        .join(User, DoctorSchedule.doctor_id == User.user_id)
+        .filter(TimeSlot.slot_date >= india_today)
+    )
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        query = query.filter(or_(User.name.ilike(term), User.email.ilike(term)))
+    rows = query.order_by(TimeSlot.slot_date.asc(), User.name.asc(), TimeSlot.start_time.asc()).all()
+    return [
+        {
+            "slot_id": slot.slot_id,
+            "doctor_id": doctor.user_id,
+            "doctor_name": doctor.name,
+            "doctor_email": doctor.email,
+            "slot_date": slot.slot_date.isoformat(),
+            "start_time": slot.start_time.strftime("%H:%M"),
+            "end_time": slot.end_time.strftime("%H:%M"),
+            "slot_duration": int((datetime.combine(slot.slot_date, slot.end_time) - datetime.combine(slot.slot_date, slot.start_time)).total_seconds() // 60),
+            "is_available": bool(slot.is_available),
+        }
+        for slot, schedule, doctor in rows
+    ]
+
+
+@router.put("/availability/{slot_id}")
+def update_admin_date_availability(
+    slot_id: int,
+    payload: AdminDateAvailabilityUpdate,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_role("Admin"))
+):
+    """Edit one unbooked date-specific slot without altering appointment history."""
+    slot = db.query(TimeSlot).filter(TimeSlot.slot_id == slot_id).with_for_update().first()
+    if not slot:
+        raise HTTPException(status_code=404, detail="Published slot not found.")
+    if not slot.is_available:
+        raise HTTPException(status_code=409, detail="This slot is already booked or unavailable and cannot be edited.")
+    if db.query(Appointment).filter(Appointment.slot_id == slot_id).first():
+        raise HTTPException(status_code=409, detail="This slot has appointment history and cannot be edited.")
+
+    india_now = datetime.now(ZoneInfo("Asia/Kolkata"))
+    if payload.slot_date < india_now.date():
+        raise HTTPException(status_code=400, detail="Availability date cannot be in the past.")
+    if payload.end_time <= payload.start_time:
+        raise HTTPException(status_code=400, detail="End time must be later than start time.")
+    duration = int((datetime.combine(payload.slot_date, payload.end_time) - datetime.combine(payload.slot_date, payload.start_time)).total_seconds() // 60)
+    if duration <= 0:
+        raise HTTPException(status_code=400, detail="Slot duration must be greater than zero.")
+    if payload.slot_date == india_now.date() and payload.start_time <= india_now.time().replace(tzinfo=None):
+        raise HTTPException(status_code=400, detail="For today, choose a start time in the future.")
+
+    doctor_role = find_role(db, "Doctor")
+    doctor = db.query(User).filter(
+        User.user_id == payload.doctor_id,
+        User.role_id == (doctor_role.role_id if doctor_role else -1),
+        User.is_active.is_(True)
+    ).first()
+    if not doctor:
+        raise HTTPException(status_code=404, detail="Active doctor not found.")
+
+    day_name = payload.slot_date.strftime("%A")
+    schedule = db.query(DoctorSchedule).filter(
+        DoctorSchedule.doctor_id == doctor.user_id,
+        func.lower(DoctorSchedule.working_day) == day_name.lower(),
+        DoctorSchedule.start_time == payload.start_time,
+        DoctorSchedule.end_time == payload.end_time,
+        DoctorSchedule.slot_duration == duration
+    ).first()
+    if not schedule:
+        schedule = DoctorSchedule(doctor_id=doctor.user_id, working_day=day_name,
+                                  start_time=payload.start_time, end_time=payload.end_time,
+                                  slot_duration=duration)
+        db.add(schedule)
+        db.flush()
+
+    duplicate = db.query(TimeSlot).filter(
+        TimeSlot.schedule_id == schedule.schedule_id,
+        TimeSlot.slot_date == payload.slot_date,
+        TimeSlot.start_time == payload.start_time,
+        TimeSlot.slot_id != slot_id
+    ).first()
+    if duplicate:
+        raise HTTPException(status_code=409, detail="Another slot already exists at this date and time.")
+
+    slot.schedule_id = schedule.schedule_id
+    slot.slot_date = payload.slot_date
+    slot.start_time = payload.start_time
+    slot.end_time = payload.end_time
+    try:
+        db.commit()
+        db.refresh(slot)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="This slot conflicts with an existing published slot.")
+    return {"message": "Slot successfully edited!", "slot_id": slot.slot_id}
+
 
 # =====================================================
 # DOCTOR SCHEDULE MANAGEMENT
@@ -2172,7 +2438,7 @@ def get_my_reception_dashboard_summary(
 class ReceptionPatientCreate(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     email: EmailStr
-    password: str = Field(min_length=8, max_length=128)
+    password: str = Field(min_length=6, max_length=128)
     phone: str = Field(min_length=10, max_length=10)
     date_of_birth: date | None = None
     gender: str | None = Field(default=None, max_length=30)
@@ -2361,7 +2627,10 @@ def reception_available_slots(
     db: Session = Depends(get_db),
     receptionist: User = Depends(require_role("Receptionist"))
 ):
-    if slot_date < date.today():
+    # Use India Standard Time consistently for appointment availability.
+    india_now = datetime.now(ZoneInfo("Asia/Kolkata"))
+    india_today = india_now.date()
+    if slot_date < india_today:
         raise HTTPException(status_code=400, detail="Choose today or a future date.")
     doctor_role = find_role(db, "Doctor")
     doctor = db.query(User).filter(User.user_id == doctor_id, User.role_id == (doctor_role.role_id if doctor_role else -1), User.is_active.is_(True)).first()
@@ -2379,7 +2648,11 @@ def reception_available_slots(
         UserLeave.to_date >= slot_date
     ).all()
     visible_slots = []
+    current_time = india_now.time().replace(tzinfo=None)
     for slot in slots:
+        # Hide slots that have already started today. Future dates remain visible.
+        if slot_date == india_today and slot.start_time <= current_time:
+            continue
         blocked = any(
             (getattr(leave, "from_time", None) is None or getattr(leave, "to_time", None) is None)
             or (slot.end_time > leave.from_time and slot.start_time < leave.to_time)
@@ -2408,8 +2681,12 @@ def reception_book_appointment(
     schedule = db.query(DoctorSchedule).filter(DoctorSchedule.schedule_id == slot.schedule_id, DoctorSchedule.doctor_id == payload.doctor_id).first()
     if not schedule:
         raise HTTPException(status_code=400, detail="Selected slot does not belong to this doctor.")
-    if slot.slot_date < date.today() or (slot.slot_date == date.today() and slot.start_time <= datetime.now().time()):
-        raise HTTPException(status_code=409, detail="This appointment time has already passed.")
+    # Recheck in IST at booking time to prevent stale-page bookings.
+    india_now = datetime.now(ZoneInfo("Asia/Kolkata"))
+    india_today = india_now.date()
+    current_time = india_now.time().replace(tzinfo=None)
+    if slot.slot_date < india_today or (slot.slot_date == india_today and slot.start_time <= current_time):
+        raise HTTPException(status_code=409, detail="This appointment time has already passed. Please select another slot.")
     if not slot.is_available:
         raise HTTPException(status_code=409, detail="This time slot has already been booked. Please choose another slot.")
     active_leave = db.query(UserLeave).filter(

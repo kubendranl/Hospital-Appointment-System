@@ -8,8 +8,15 @@ class Settings(BaseSettings):
     database_url: str
     jwt_secret_key: str
     jwt_algorithm: str = "HS256"
-    access_token_expire_minutes: int = 30
+
+    access_token_expire_minutes: int = 5
+    refresh_token_expire_days: int = 7
+
     initial_admin_setup_key: str | None = None
+
+    # Local development: False.
+    # Set True when deployed behind HTTPS.
+    cookie_secure: bool = False
 
     model_config = SettingsConfigDict(
         env_file=".env",

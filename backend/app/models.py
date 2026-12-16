@@ -478,3 +478,43 @@ class AuditLog(Base):
         DateTime(timezone=True),
         server_default=func.now()
     )
+# =====================================================
+# AUTHENTICATION SESSIONS
+# =====================================================
+
+class AuthSession(Base):
+    __tablename__ = "auth_sessions"
+
+    session_id: Mapped[int] = mapped_column(primary_key=True)
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.user_id"),
+        nullable=False,
+        index=True
+    )
+
+    refresh_token_hash: Mapped[str] = mapped_column(
+        String(255),
+        unique=True,
+        nullable=False
+    )
+
+    expires_at: Mapped[DateTime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False
+    )
+
+    revoked_at: Mapped[DateTime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True
+    )
+
+    created_at: Mapped[DateTime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False
+    )
+
+    user_agent: Mapped[str | None] = mapped_column(String(500))
+
+    ip_address: Mapped[str | None] = mapped_column(String(50))

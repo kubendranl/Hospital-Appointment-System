@@ -2,7 +2,35 @@ import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./style.css";
 
-const API_URL = "http://127.0.0.1:8000";
+const API_URL = "http://localhost:8000";
+
+// Read only the CSRF cookie. Authentication cookies remain HttpOnly.
+function readCookie(name) {
+  const prefix = `${name}=`;
+  const item = document.cookie.split(";").map(value => value.trim()).find(value => value.startsWith(prefix));
+  return item ? decodeURIComponent(item.slice(prefix.length)) : "";
+}
+
+// Share one refresh request when several API calls receive 401 together.
+let refreshPromise = null;
+
+async function refreshCookieSession() {
+  if (!refreshPromise) {
+    const csrfToken = readCookie("csrf_token");
+    if (!csrfToken) return false;
+
+    refreshPromise = fetch(`${API_URL}/auth/refresh`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "X-CSRF-Token": csrfToken }
+    })
+      .then(response => response.ok)
+      .catch(() => false)
+      .finally(() => { refreshPromise = null; });
+  }
+
+  return refreshPromise;
+}
 
 // Shared validation helpers used by every account form in this frontend.
 function normalizePhone(value) {
@@ -119,17 +147,8 @@ function App() {
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(false);
 
-  const [currentUser, setCurrentUser] = useState(() => {
-    try {
-      const token = localStorage.getItem("access_token");
-      const user = JSON.parse(localStorage.getItem("user") || "null");
-      if (token && user && roleMenus[user.role]) return user;
-    } catch {
-      localStorage.removeItem("access_token");
-      localStorage.removeItem("user");
-    }
-    return null;
-  });
+  const [currentUser, setCurrentUser] = useState(null);
+  const [authInitializing, setAuthInitializing] = useState(true);
 
   // Doctor management state (Admin only)
   const [doctors, setDoctors] = useState([]);
@@ -188,6 +207,8 @@ function App() {
 
   // Receptionist appointment booking
   const [bookingPatients, setBookingPatients] = useState([]);
+  const [selectedReceptionBookingPatient, setSelectedReceptionBookingPatient] = useState(null);
+  const [receptionRegisterMode, setReceptionRegisterMode] = useState("old");
   const [bookingPatientSearch, setBookingPatientSearch] = useState("");
   const [bookingDepartments, setBookingDepartments] = useState([]);
   const [bookingDoctors, setBookingDoctors] = useState([]);
@@ -375,16 +396,14 @@ function App() {
   const [scheduleError, setScheduleError] = useState("");
   const [scheduleMessage, setScheduleMessage] = useState("");
   const [editingScheduleId, setEditingScheduleId] = useState(null);
-  const [scheduleForm, setScheduleForm] = useState({ doctor_id: "", working_day: "Monday", start_time: "09:00", end_time: "17:00", slot_duration: 15 });
+  const [scheduleForm, setScheduleForm] = useState({ doctor_id: "", slot_date: new Date().toISOString().slice(0,10), start_time: "09:00", end_time: "17:00", slot_duration: 15 });
 
   const dashboard = Boolean(currentUser);
   const selectedRoleData = roles.find(role => role.name === selectedRole);
   const menuItems = currentUser ? roleMenus[currentUser.role] || [] : [];
 
   function expireSession() {
-    const role = currentUser?.role || "Admin";
-    localStorage.removeItem("access_token");
-    localStorage.removeItem("user");
+    const role = currentUser?.role || selectedRole || "Admin";
     setCurrentUser(null);
     setSelectedRole(role);
     setIsRegister(false);
@@ -397,19 +416,86 @@ function App() {
     setDashboardSummaryError("");
     setEmail("");
     setPassword("");
-    setMessage("Your session has expired. Please sign in again.");
+    setMessage("Your login session has ended. Please sign in again.");
     setDoctorError("");
     setUserError("");
   }
 
   async function authorizedFetch(url, options = {}) {
-    const response = await fetch(url, options);
+    const method = (options.method || "GET").toUpperCase();
+    const unsafeMethod = ["POST", "PUT", "PATCH", "DELETE"].includes(method);
+
+    const buildRequestOptions = () => {
+      const headers = new Headers(options.headers || {});
+      if (unsafeMethod) {
+        const csrfToken = readCookie("csrf_token");
+        if (csrfToken) headers.set("X-CSRF-Token", csrfToken);
+      }
+      return {
+        ...options,
+        headers,
+        credentials: "include"
+      };
+    };
+
+    let response = await fetch(url, buildRequestOptions());
+
     if (response.status === 401) {
-      expireSession();
-      throw new Error("__SESSION_EXPIRED__");
+      const refreshed = await refreshCookieSession();
+      if (!refreshed) {
+        expireSession();
+        throw new Error("__SESSION_EXPIRED__");
+      }
+
+      // Retry the original request with the newly issued cookies and CSRF token.
+      response = await fetch(url, buildRequestOptions());
+      if (response.status === 401) {
+        expireSession();
+        throw new Error("__SESSION_EXPIRED__");
+      }
     }
+
     return response;
   }
+
+  // Restore an existing cookie session when the page is opened or refreshed.
+  useEffect(() => {
+    let active = true;
+
+    async function restoreSession() {
+      try {
+        let response = await fetch(`${API_URL}/auth/me`, {
+          method: "GET",
+          credentials: "include"
+        });
+
+        if (response.status === 401) {
+          const refreshed = await refreshCookieSession();
+          if (refreshed) {
+            response = await fetch(`${API_URL}/auth/me`, {
+              method: "GET",
+              credentials: "include"
+            });
+          }
+        }
+
+        if (response.ok) {
+          const user = await response.json();
+          if (active && user && roleMenus[user.role]) {
+            setCurrentUser(user);
+            setSelectedRole(null);
+          }
+        }
+      } catch (error) {
+        // A visitor without a valid session should simply see the portal screen.
+      } finally {
+        if (active) setAuthInitializing(false);
+      }
+    }
+
+    restoreSession();
+    return () => { active = false; };
+  }, []);
 
   async function loadAdminAppointments() {
     setAppointmentLoading(true);
@@ -587,12 +673,6 @@ function App() {
         gender: savedProfile.gender || ""
       });
       setCurrentUser(previous => previous ? { ...previous, name: savedProfile.name, email: savedProfile.email } : previous);
-      try {
-        const savedUser = JSON.parse(localStorage.getItem("user") || "{}");
-        localStorage.setItem("user", JSON.stringify({ ...savedUser, name: savedProfile.name, email: savedProfile.email }));
-      } catch (storageError) {
-        // The profile update succeeded even if local browser storage is unavailable.
-      }
 
       setPatientProfileEditing(false);
       setPatientProfileMessage("Profile updated successfully!");
@@ -843,11 +923,11 @@ function App() {
       if (!response.ok) throw new Error(data.detail || "Unable to update profile.");
       setDoctorProfile(data.profile);
       setDoctorProfileForm({ name: data.profile.name || "", phone: data.profile.phone || "" });
-      setCurrentUser(previous => {
-        const updated = { ...previous, name: data.profile.name, phone: data.profile.phone };
-        localStorage.setItem("user", JSON.stringify(updated));
-        return updated;
-      });
+      setCurrentUser(previous => previous ? {
+        ...previous,
+        name: data.profile.name,
+        phone: data.profile.phone
+      } : previous);
       setDoctorProfileMessage(data.message || "Profile updated successfully.");
     } catch (error) {
       if (error.message !== "__SESSION_EXPIRED__") setDoctorProfileError(error.message || "Unable to update profile.");
@@ -888,18 +968,33 @@ function App() {
   }
 
   async function cancelDoctorLeave(leaveId) {
-    if (!window.confirm("Cancel this pending leave request?")) return;
-    setDoctorLeaveLoading(true); setDoctorLeaveError(""); setDoctorLeaveMessage("");
+    if (!window.confirm("Are you sure you want to cancel this leave?")) return;
+    setDoctorLeaveLoading(true);
+    setDoctorLeaveError("");
+    setDoctorLeaveMessage("");
+
     try {
-      const response = await authorizedFetch(`${API_URL}/admin/my-leaves/${leaveId}`, { method: "DELETE", headers: getAuthHeaders() });
+      const response = await authorizedFetch(
+        `${API_URL}/admin/my-leaves/${leaveId}`,
+        {
+          method: "DELETE",
+          headers: getAuthHeaders()
+        }
+      );
       const data = await response.json();
-      if (!response.ok) throw new Error(data.detail || "Unable to cancel leave request.");
-      setDoctorLeaveMessage(data.message || "Leave request cancelled.");
+
+      if (!response.ok) {
+        throw new Error(data.detail || "Unable to cancel leave.");
+      }
+
+      setDoctorLeaveMessage(data.message || "Leave cancelled successfully.");
       await loadMyDoctorLeaves();
     } catch (error) {
       if (error.message === "__SESSION_EXPIRED__") return;
-      setDoctorLeaveError(error.message || "Unable to cancel leave request.");
-    } finally { setDoctorLeaveLoading(false); }
+      setDoctorLeaveError(error.message || "Unable to cancel leave.");
+    } finally {
+      setDoctorLeaveLoading(false);
+    }
   }
 
   useEffect(() => {
@@ -908,11 +1003,11 @@ function App() {
   }, [currentUser, activeSection]);
 
   async function loadDoctorSchedules(searchValue = scheduleSearch) {
-    setScheduleLoading(true); setScheduleError(""); setScheduleMessage("");
+    setScheduleLoading(true); setScheduleError("");
     try {
       const params = new URLSearchParams();
       if (searchValue.trim()) params.set("search", searchValue.trim());
-      const response = await authorizedFetch(`${API_URL}/admin/schedules?${params.toString()}`, { method: "GET", headers: getAuthHeaders() });
+      const response = await authorizedFetch(`${API_URL}/admin/availability?${params.toString()}`, { method: "GET", headers: getAuthHeaders() });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "Unable to load doctor schedules.");
       setDoctorSchedules(Array.isArray(data) ? data : []);
@@ -929,43 +1024,55 @@ function App() {
     }
   }, [currentUser, activeSection]);
 
-  function resetScheduleForm() {
-    setScheduleForm({ doctor_id: "", working_day: "Monday", start_time: "09:00", end_time: "17:00", slot_duration: 15 });
-    setEditingScheduleId(null);
-  }
-
   function editSchedule(item) {
-    setEditingScheduleId(item.schedule_id);
-    setScheduleForm({ doctor_id: String(item.doctor_id), working_day: item.working_day, start_time: item.start_time, end_time: item.end_time, slot_duration: item.slot_duration });
-    setScheduleMessage(""); setScheduleError("");
+    if (!item.is_available) {
+      setScheduleError("Booked or unavailable slots cannot be edited.");
+      return;
+    }
+    setScheduleError("");
+    setScheduleMessage("");
+    setEditingScheduleId(item.slot_id);
+    setScheduleForm({
+      doctor_id: String(item.doctor_id),
+      slot_date: item.slot_date,
+      start_time: item.start_time,
+      end_time: item.end_time,
+      slot_duration: Number(item.slot_duration || 15)
+    });
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
-  async function saveSchedule(event) {
-    event.preventDefault(); setScheduleLoading(true); setScheduleError(""); setScheduleMessage("");
-    try {
-      const payload = { working_day: scheduleForm.working_day, start_time: scheduleForm.start_time, end_time: scheduleForm.end_time, slot_duration: Number(scheduleForm.slot_duration) };
-      if (!editingScheduleId) payload.doctor_id = Number(scheduleForm.doctor_id);
-      const response = await authorizedFetch(`${API_URL}/admin/schedules${editingScheduleId ? `/${editingScheduleId}` : ""}`, { method: editingScheduleId ? "PUT" : "POST", headers: getAuthHeaders(true), body: JSON.stringify(payload) });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.detail || "Unable to save schedule.");
-      setScheduleMessage(editingScheduleId ? "Doctor schedule updated successfully." : "Doctor schedule created successfully.");
-      resetScheduleForm(); await loadDoctorSchedules("");
-    } catch (error) { if (error.message !== "__SESSION_EXPIRED__") setScheduleError(error.message || "Unable to save schedule."); }
-    finally { setScheduleLoading(false); }
+  function resetScheduleForm() {
+    setScheduleForm({ doctor_id: "", slot_date: new Date().toISOString().slice(0,10), start_time: "09:00", end_time: "17:00", slot_duration: 15 });
+    setEditingScheduleId(null);
   }
 
-  async function deleteSchedule(item) {
-    if (!window.confirm(`Delete ${item.doctor_name}'s ${item.working_day} schedule?`)) return;
+  async function saveSchedule(event) {
+    event.preventDefault();
     setScheduleLoading(true); setScheduleError(""); setScheduleMessage("");
     try {
-      const response = await authorizedFetch(`${API_URL}/admin/schedules/${item.schedule_id}`, { method: "DELETE", headers: getAuthHeaders() });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.detail || "Unable to delete schedule.");
-      setScheduleMessage("Schedule deleted successfully."); await loadDoctorSchedules("");
-    } catch (error) { if (error.message !== "__SESSION_EXPIRED__") setScheduleError(error.message || "Unable to delete schedule."); }
-    finally { setScheduleLoading(false); }
+      const payload = {
+        doctor_id: Number(scheduleForm.doctor_id),
+        slot_date: scheduleForm.slot_date,
+        start_time: scheduleForm.start_time,
+        end_time: scheduleForm.end_time,
+        slot_duration: Number(scheduleForm.slot_duration)
+      };
+      const response = await authorizedFetch(
+        editingScheduleId ? `${API_URL}/admin/availability/${editingScheduleId}` : `${API_URL}/admin/availability`,
+        { method: editingScheduleId ? "PUT" : "POST", headers: getAuthHeaders(true), body: JSON.stringify(payload) }
+      );
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Unable to publish doctor availability.");
+      const successMessage = editingScheduleId ? "Slot successfully edited!" : `Slot(s) successfully created! ${data.created_slots} new slot(s) created.`;
+      resetScheduleForm();
+      await loadDoctorSchedules("");
+      setScheduleMessage(successMessage);
+    } catch (error) {
+      if (error.message !== "__SESSION_EXPIRED__") setScheduleError(error.message || "Unable to publish doctor availability.");
+    } finally { setScheduleLoading(false); }
   }
+
 
   async function loadAdminLeaves(searchValue = leaveSearch, statusValue = leaveStatusFilter) {
     setLeaveLoading(true);
@@ -1009,7 +1116,7 @@ function App() {
 
   useEffect(() => {
     if (currentUser?.role === "Admin" && activeSection === "leaves") loadAdminLeaves();
-  }, [currentUser, activeSection]);
+  }, []);
 
   function clearForm() {
     setName("");
@@ -1052,6 +1159,7 @@ function App() {
     try {
       const response = await fetch(`${API_URL}/auth/register`, {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: name.trim(), email: email.trim().toLowerCase(), password, phone })
       });
@@ -1074,16 +1182,21 @@ function App() {
     try {
       const response = await fetch(`${API_URL}/auth/login`, {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email: email.trim().toLowerCase(), password })
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "Login failed.");
       if (data.role?.toLowerCase() !== selectedRole?.toLowerCase()) {
+        const csrfToken = readCookie("csrf_token");
+        await fetch(`${API_URL}/auth/logout`, {
+          method: "POST",
+          credentials: "include",
+          headers: csrfToken ? { "X-CSRF-Token": csrfToken } : {}
+        });
         throw new Error("This account does not belong to the selected portal.");
       }
-      localStorage.setItem("access_token", data.access_token);
-      localStorage.setItem("user", JSON.stringify(data));
       setCurrentUser(data);
       setActiveSection("overview");
       setSelectedRole(null);
@@ -1095,13 +1208,23 @@ function App() {
     }
   }
 
-  function handleLogout() {
+  async function handleLogout() {
     const confirmed = window.confirm(
       `Are you sure you want to log out of your ${currentUser?.role || "account"}?`
     );
     if (!confirmed) return;
-    localStorage.removeItem("access_token");
-    localStorage.removeItem("user");
+
+    try {
+      const csrfToken = readCookie("csrf_token");
+      await fetch(`${API_URL}/auth/logout`, {
+        method: "POST",
+        credentials: "include",
+        headers: csrfToken ? { "X-CSRF-Token": csrfToken } : {}
+      });
+    } catch (error) {
+      // Clear the local UI even if the network is unavailable.
+    }
+
     setCurrentUser(null);
     setSelectedRole(null);
     setActiveSection("overview");
@@ -1115,11 +1238,8 @@ function App() {
   }
 
   function getAuthHeaders(json = false) {
-    const token = localStorage.getItem("access_token");
-    return {
-      ...(json ? { "Content-Type": "application/json" } : {}),
-      Authorization: `Bearer ${token}`
-    };
+    // Authentication is supplied by HttpOnly cookies, never by a Bearer header.
+    return json ? { "Content-Type": "application/json" } : {};
   }
 
   async function loadDepartments(searchValue = departmentSearch) {
@@ -1259,9 +1379,21 @@ function App() {
       const response = await authorizedFetch(`${API_URL}/admin/reception/patients`, { method: "POST", headers: getAuthHeaders(true), body: JSON.stringify(payload) });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "Unable to register patient.");
-      setReceptionPatientMessage(`Patient registered successfully. Patient ID: ${data.patient_id}. OP number will be assigned when an appointment is booked.`);
+      const newlyRegisteredPatient = {
+        patient_id: data.patient_id,
+        name: receptionPatientForm.name.trim(),
+        phone: receptionPatientForm.phone,
+        email: receptionPatientForm.email,
+        date_of_birth: receptionPatientForm.date_of_birth,
+        gender: receptionPatientForm.gender,
+        blood_group: receptionPatientForm.blood_group,
+        address: receptionPatientForm.address
+      };
+      setSelectedReceptionBookingPatient(newlyRegisteredPatient);
+      setBookingForm({ patient_id: String(data.patient_id), department_id: "", doctor_id: "", slot_date: "", slot_id: "" });
       setReceptionPatientForm({ name: "", email: "", password: "", phone: "", date_of_birth: "", gender: "", blood_group: "", address: "" });
       await loadReceptionPatients("");
+      setActiveSection("booking");
     } catch (error) {
       if (error.message === "__SESSION_EXPIRED__") return;
       setReceptionPatientError(error.message || "Unable to register patient.");
@@ -1290,6 +1422,16 @@ function App() {
       await loadReceptionPatients(receptionPatientSearch);
     } catch (error) { if (error.message !== "__SESSION_EXPIRED__") setReceptionPatientError(error.message || "Unable to update patient."); }
     finally { setReceptionPatientSaving(false); }
+  }
+
+  function chooseReceptionPatientForBooking(patient) {
+    setSelectedReceptionBookingPatient(patient);
+    setBookingForm({ patient_id: String(patient.patient_id), department_id: "", doctor_id: "", slot_date: "", slot_id: "" });
+    setBookingSlots([]);
+    setBookingConfirmation(null);
+    setBookingMessage("");
+    setBookingError("");
+    setActiveSection("booking");
   }
 
   useEffect(() => {
@@ -2341,7 +2483,7 @@ function App() {
     catch (error) { if (error.message !== "__SESSION_EXPIRED__") setBookingError(error.message || "Unable to load patients."); } finally { setBookingLoading(false); }
   }
   async function loadBookingDepartments() {
-    try { const response = await authorizedFetch(`${API_URL}/admin/departments`, { headers: getAuthHeaders() }); const data = await response.json(); if (!response.ok) throw new Error(data.detail || "Unable to load departments."); setBookingDepartments(Array.isArray(data) ? data : []); } catch (error) { if (error.message !== "__SESSION_EXPIRED__") setBookingError(error.message); }
+    try { const response = await authorizedFetch(`${API_URL}/admin/reception/departments`, { headers: getAuthHeaders() }); const data = await response.json(); if (!response.ok) throw new Error(data.detail || "Unable to load departments."); setBookingDepartments(Array.isArray(data) ? data : []); } catch (error) { if (error.message !== "__SESSION_EXPIRED__") setBookingError(error.message); }
   }
   async function loadBookingDoctors(departmentId = bookingForm.department_id) {
     setBookingDoctors([]); setBookingSlots([]); setBookingForm(v => ({ ...v, doctor_id: "", slot_id: "" }));
@@ -2356,7 +2498,7 @@ function App() {
     try { if (!bookingForm.patient_id || !bookingForm.doctor_id || !bookingForm.slot_id) throw new Error("Select a patient, doctor and available time slot."); const response = await authorizedFetch(`${API_URL}/admin/reception/appointments`, { method: "POST", headers: getAuthHeaders(true), body: JSON.stringify({ patient_id: Number(bookingForm.patient_id), doctor_id: Number(bookingForm.doctor_id), slot_id: Number(bookingForm.slot_id) }) }); const data = await response.json(); if (!response.ok) throw new Error(data.detail || "Unable to book appointment."); setBookingConfirmation(data); setBookingMessage(data.message || "Appointment booked successfully."); setBookingSlots(items => items.filter(item => String(item.slot_id) !== String(bookingForm.slot_id))); setBookingForm(v => ({ ...v, slot_id: "" })); }
     catch (error) { if (error.message !== "__SESSION_EXPIRED__") setBookingError(error.message || "Unable to book appointment."); } finally { setBookingSaving(false); }
   }
-  useEffect(() => { if (currentUser?.role === "Receptionist" && activeSection === "booking") { loadBookingPatients(""); loadBookingDepartments(); loadBookingDoctors(""); } }, [currentUser, activeSection]);
+  useEffect(() => { if (currentUser?.role === "Receptionist" && activeSection === "booking") { loadBookingDepartments(); loadBookingDoctors(""); } }, [currentUser, activeSection]);
 
   async function loadReceptionAppointments(search = receptionAppointmentSearch, status = receptionAppointmentStatus, dateValue = receptionAppointmentDate) {
     setReceptionAppointmentLoading(true); setReceptionAppointmentError("");
@@ -2922,24 +3064,24 @@ function App() {
       const activeDoctors = doctors.filter(item => item.is_active);
       return (
         <div className="schedule-management-page">
-          <div className="section-heading"><div><span className="eyebrow">CLINICAL OPERATIONS</span><h2>Doctor Schedule Management</h2><p className="dashboard-subtitle">Configure weekly consultation hours for active doctors.</p></div><button type="button" className="user-refresh-button" onClick={() => loadDoctorSchedules()} disabled={scheduleLoading}>{scheduleLoading ? "Loading..." : "↻ Refresh"}</button></div>
+          <div className="section-heading"><div><span className="eyebrow">CLINICAL OPERATIONS</span><h2>Doctor Slot Publishing</h2><p className="dashboard-subtitle">Publish slots for a specific date. Published slots appear automatically for Receptionist and Patient booking.</p></div><button type="button" className="user-refresh-button" onClick={() => loadDoctorSchedules()} disabled={scheduleLoading}>{scheduleLoading ? "Loading..." : "↻ Refresh"}</button></div>
           {scheduleError && <div className="user-alert user-alert-error" role="alert">{scheduleError}</div>}
           {scheduleMessage && <div className="user-alert user-alert-success" role="status">{scheduleMessage}</div>}
           <form className="schedule-form" onSubmit={saveSchedule}>
-            <div className="schedule-form-heading"><div><h3>{editingScheduleId ? "Edit Doctor Schedule" : "Create Doctor Schedule"}</h3><p>Set the weekly day, consultation hours and appointment slot length.</p></div><span className="schedule-form-icon">◷</span></div>
+            <div className="schedule-form-heading"><div><h3>Publish Doctor Slots</h3><p>Select a doctor and a specific date. The same slots will be available to Receptionist and Patient booking.</p></div><span className="schedule-form-icon">◷</span></div>
             <div className="schedule-form-grid">
-              <label>Doctor<select required value={scheduleForm.doctor_id} disabled={Boolean(editingScheduleId)} onChange={e => setScheduleForm({ ...scheduleForm, doctor_id: e.target.value })}><option value="">Select a doctor</option>{activeDoctors.map(d => <option key={d.user_id} value={d.user_id}>{d.name} · {d.department_name || "No department"}</option>)}</select></label>
-              <label>Working Day<select value={scheduleForm.working_day} onChange={e => setScheduleForm({ ...scheduleForm, working_day: e.target.value })}>{["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"].map(day => <option key={day}>{day}</option>)}</select></label>
+              <label>Doctor<select required value={scheduleForm.doctor_id} onChange={e => setScheduleForm({ ...scheduleForm, doctor_id: e.target.value })}><option value="">Select a doctor</option>{activeDoctors.map(d => <option key={d.user_id} value={d.user_id}>{d.name} · {d.department_name || "No department"}</option>)}</select></label>
+              <label>Available Date<input type="date" min={new Date().toISOString().slice(0,10)} required value={scheduleForm.slot_date} onChange={e => setScheduleForm({ ...scheduleForm, slot_date: e.target.value })}/></label>
               <label>Start Time<input type="time" required value={scheduleForm.start_time} onChange={e => setScheduleForm({ ...scheduleForm, start_time: e.target.value })}/></label>
               <label>End Time<input type="time" required value={scheduleForm.end_time} onChange={e => setScheduleForm({ ...scheduleForm, end_time: e.target.value })}/></label>
               <label>Slot Duration<select value={scheduleForm.slot_duration} onChange={e => setScheduleForm({ ...scheduleForm, slot_duration: Number(e.target.value) })}>{[10,15,20,30,45,60].map(n => <option key={n} value={n}>{n} minutes</option>)}</select></label>
             </div>
-            <div className="schedule-form-actions"><button type="submit" className="user-primary-button" disabled={scheduleLoading || (!editingScheduleId && activeDoctors.length === 0)}>{scheduleLoading ? "Saving..." : editingScheduleId ? "Update Schedule" : "Add Schedule"}</button>{editingScheduleId && <button type="button" className="user-secondary-button" onClick={resetScheduleForm}>Cancel</button>}</div>
+            <div className="schedule-form-actions"><button type="submit" className="user-primary-button" disabled={scheduleLoading || activeDoctors.length === 0}>{scheduleLoading ? (editingScheduleId ? "Saving..." : "Publishing...") : (editingScheduleId ? "Save Changes" : "Publish Slots")}</button>{editingScheduleId && <button type="button" className="user-secondary-button" disabled={scheduleLoading} onClick={resetScheduleForm}>Cancel Edit</button>}</div>
             {!editingScheduleId && activeDoctors.length === 0 && <p className="schedule-help">No active doctors are available. Add or activate a doctor first.</p>}
           </form>
-          <section className="schedule-directory-card"><div className="schedule-directory-heading"><div><h3>Weekly Doctor Schedules</h3><p>{doctorSchedules.length} schedule(s) returned from PostgreSQL.</p></div><span className="schedule-count">{doctorSchedules.length} records</span></div>
+          <section className="schedule-directory-card"><div className="schedule-directory-heading"><div><h3>Published Doctor Slots</h3><p>Date-specific slots shared with Receptionist and Patient booking.</p></div><span className="schedule-count">{doctorSchedules.length} records</span></div>
             <form className="schedule-search-row" onSubmit={e => { e.preventDefault(); loadDoctorSchedules(); }}><input type="search" value={scheduleSearch} onChange={e => setScheduleSearch(e.target.value)} placeholder="Search doctor name or email"/><button type="submit" className="user-primary-button" disabled={scheduleLoading}>Search</button><button type="button" className="user-secondary-button" disabled={scheduleLoading} onClick={() => { setScheduleSearch(""); loadDoctorSchedules(""); }}>Clear</button></form>
-            <div className="schedule-table-wrap"><table className="schedule-table"><thead><tr><th>DOCTOR</th><th>DEPARTMENT</th><th>WORKING DAY</th><th>CONSULTATION HOURS</th><th>SLOT LENGTH</th><th>ACTIONS</th></tr></thead><tbody>{scheduleLoading && doctorSchedules.length === 0 ? <tr><td colSpan="6">Loading schedules...</td></tr> : doctorSchedules.length === 0 ? <tr><td colSpan="6"><div className="schedule-empty"><strong>No schedules found</strong><p>There are no matching schedule records in the database.</p></div></td></tr> : doctorSchedules.map(item => <tr key={item.schedule_id}><td><strong>{item.doctor_name}</strong><small>{item.doctor_email}</small></td><td>{item.department_name || "—"}</td><td><span className="schedule-day-pill">{item.working_day}</span></td><td>{item.start_time} – {item.end_time}</td><td>{item.slot_duration} min</td><td><div className="schedule-actions"><button type="button" onClick={() => editSchedule(item)}>Edit</button><button type="button" className="danger-button" disabled={scheduleLoading} onClick={() => deleteSchedule(item)}>Delete</button></div></td></tr>)}</tbody></table></div>
+            <div className="schedule-table-wrap"><table className="schedule-table"><thead><tr><th>DOCTOR</th><th>DATE</th><th>TIME</th><th>DURATION</th><th>STATUS</th><th>ACTIONS</th></tr></thead><tbody>{scheduleLoading && doctorSchedules.length === 0 ? <tr><td colSpan="6">Loading published slots...</td></tr> : doctorSchedules.length === 0 ? <tr><td colSpan="6"><div className="schedule-empty"><strong>No published slots found</strong><p>Publish date-based slots above. They will appear here.</p></div></td></tr> : doctorSchedules.map(item => <tr key={item.slot_id}><td><strong>{item.doctor_name}</strong><small>{item.doctor_email}</small></td><td>{item.slot_date}</td><td>{item.start_time} – {item.end_time}</td><td>{item.slot_duration} min</td><td><span className="schedule-day-pill">{item.is_available ? "Available" : "Booked / blocked"}</span></td><td><div className="schedule-actions"><button type="button" disabled={!item.is_available || scheduleLoading} onClick={() => editSchedule(item)}>Edit</button></div></td></tr>)}</tbody></table></div>
           </section>
         </div>
       );
@@ -3013,7 +3155,7 @@ function App() {
           </form>
           <section className="doctor-leave-list"><div className="doctor-leave-list-heading"><div><h3>My Leave Requests</h3><p>Only requests submitted by your account are shown.</p></div><span>{doctorLeaves.length} records</span></div>
             <div className="doctor-leave-table-wrap"><table><thead><tr><th>DATE / TIME RANGE</th><th>REASON</th><th>STATUS</th><th>REVIEWED BY</th><th>ACTION</th></tr></thead><tbody>
-              {doctorLeaveLoading && doctorLeaves.length === 0 ? <tr><td colSpan="5">Loading your leave requests...</td></tr> : doctorLeaves.length === 0 ? <tr><td colSpan="5"><div className="doctor-leave-empty"><strong>No leave requests yet</strong><p>Your submitted leave requests will appear here.</p></div></td></tr> : doctorLeaves.map(item => <tr key={item.leave_id}><td><strong>{item.from_date}</strong><small>to {item.to_date}</small><small>{item.from_time && item.to_time ? `${item.from_time}–${item.to_time}` : "Full day"}</small></td><td>{item.reason}</td><td><span className={`leave-status-pill ${String(item.status || "").toLowerCase()}`}>{item.status}</span></td><td>{item.approved_by || "Awaiting review"}</td><td>{String(item.status || "").toLowerCase() === "pending" ? <button type="button" className="leave-reject-button" disabled={doctorLeaveLoading} onClick={() => cancelDoctorLeave(item.leave_id)}>Cancel</button> : <span className="doctor-leave-reviewed">—</span>}</td></tr>)}
+              {doctorLeaveLoading && doctorLeaves.length === 0 ? <tr><td colSpan="5">Loading your leave requests...</td></tr> : doctorLeaves.length === 0 ? <tr><td colSpan="5"><div className="doctor-leave-empty"><strong>No leave requests yet</strong><p>Your submitted leave requests will appear here.</p></div></td></tr> : doctorLeaves.map(item => <tr key={item.leave_id}><td><strong>{item.from_date}</strong><small>to {item.to_date}</small><small>{item.from_time && item.to_time ? `${item.from_time}–${item.to_time}` : "Full day"}</small></td><td>{item.reason}</td><td><span className={`leave-status-pill ${String(item.status || "").toLowerCase()}`}>{item.status}</span></td><td>{item.approved_by || "Awaiting review"}</td><td>{["pending", "approved"].includes(String(item.status || "").toLowerCase()) ? <button type="button" className="leave-reject-button" disabled={doctorLeaveLoading} onClick={() => cancelDoctorLeave(item.leave_id)}>Cancel</button> : <span className="doctor-leave-reviewed">—</span>}</td></tr>)}
             </tbody></table></div>
           </section>
         </div>
@@ -3137,9 +3279,17 @@ function App() {
           {bookingMessage && <div className="user-alert user-alert-success" role="status">{bookingMessage}</div>}
           {bookingConfirmation && <section className="reception-booking-confirmation"><span>BOOKING CONFIRMED</span><h3>{bookingConfirmation.op_number}</h3><p>{bookingConfirmation.patient_name} · Dr. {bookingConfirmation.doctor_name}</p><p>{bookingConfirmation.appointment_date} · {bookingConfirmation.start_time} – {bookingConfirmation.end_time}</p><strong>Status: {bookingConfirmation.status}</strong></section>}
           <form className="reception-booking-card" onSubmit={submitReceptionBooking}>
-            <div className="reception-booking-step"><span>01</span><div><h3>Select patient</h3><p>Search the existing patient database.</p></div></div>
-            <div className="reception-booking-patient-search"><input type="search" value={bookingPatientSearch} onChange={e => setBookingPatientSearch(e.target.value)} placeholder="Search patient by name, phone, email or ID"/><button type="button" className="user-secondary-button" onClick={() => loadBookingPatients()} disabled={bookingLoading}>Search</button></div>
-            <label className="reception-booking-field">Patient *<select required value={bookingForm.patient_id} onChange={e => setBookingForm(v => ({ ...v, patient_id: e.target.value }))}><option value="">Select patient</option>{bookingPatients.map(p => <option key={p.patient_id} value={p.patient_id}>{p.name} · Patient #{p.patient_id} · {p.phone || p.email}</option>)}</select></label>
+            <div className="reception-booking-step"><span>01</span><div><h3>Selected patient</h3><p>Patient selected from Old Patient search or newly registered.</p></div></div>
+            {selectedReceptionBookingPatient ? (
+              <div className="reception-booking-patient-search" style={{display:"block",padding:"14px",border:"1px solid #dbe3ef",borderRadius:"12px"}}>
+                <strong>{selectedReceptionBookingPatient.name}</strong>
+                <p>Patient ID: #{selectedReceptionBookingPatient.patient_id} · Phone: {selectedReceptionBookingPatient.phone || "Not provided"}</p>
+                <p>Email: {selectedReceptionBookingPatient.email || "Not provided"}</p>
+                <button type="button" className="user-secondary-button" onClick={() => setActiveSection("register")}>Change patient</button>
+              </div>
+            ) : (
+              <div className="user-alert user-alert-error">No patient selected. Return to Register Patient and search for an existing patient or register a new patient.</div>
+            )}
             <div className="reception-booking-step"><span>02</span><div><h3>Select department and doctor</h3><p>Only active doctors are listed.</p></div></div>
             <div className="reception-booking-grid"><label className="reception-booking-field">Department<select value={bookingForm.department_id} onChange={e => { const value=e.target.value; setBookingForm(v => ({...v,department_id:value,doctor_id:"",slot_id:""})); loadBookingDoctors(value); }}><option value="">All departments</option>{bookingDepartments.map(d => <option key={d.department_id} value={d.department_id}>{d.department_name}</option>)}</select></label><label className="reception-booking-field">Doctor *<select required value={bookingForm.doctor_id} onChange={e => { const value=e.target.value; setBookingForm(v => ({...v,doctor_id:value,slot_id:""})); setBookingSlots([]); }}><option value="">Select doctor</option>{bookingDoctors.map(d => <option key={d.doctor_id} value={d.doctor_id}>{d.doctor_name} · {d.department_name}</option>)}</select></label></div>
             <div className="reception-booking-step"><span>03</span><div><h3>Choose date and time</h3><p>Only available slots configured for the selected doctor are shown.</p></div></div>
@@ -3154,26 +3304,41 @@ function App() {
     if (role === "Receptionist" && activeSection === "register") {
       return (
         <div className="reception-patient-page">
-          <div className="section-heading"><div><span className="eyebrow">RECEPTION WORKSPACE</span><h2>Register Patient</h2><p className="dashboard-subtitle">Create a patient account and save the patient's details to the hospital database.</p></div></div>
-          {receptionPatientMessage && <div className="user-alert user-alert-success" role="status">{receptionPatientMessage}</div>}
+          <div className="section-heading"><div><span className="eyebrow">RECEPTION WORKSPACE</span><h2>Patient Registration & Appointment</h2><p className="dashboard-subtitle">Choose an existing patient or register a new patient before booking.</p></div></div>
+          <div className="reception-booking-actions" style={{marginBottom:"18px"}}>
+            <button type="button" className={receptionRegisterMode === "old" ? "user-primary-button" : "user-secondary-button"} onClick={() => {setReceptionRegisterMode("old");setReceptionPatientError("");}}>Old Patient</button>
+            <button type="button" className={receptionRegisterMode === "new" ? "user-primary-button" : "user-secondary-button"} onClick={() => {setReceptionRegisterMode("new");setReceptionPatientError("");}}>New Patient</button>
+          </div>
           {receptionPatientError && <div className="user-alert user-alert-error" role="alert">{receptionPatientError}</div>}
-          <form className="reception-patient-form" onSubmit={submitReceptionPatient} autoComplete="off">
-            <div className="reception-patient-form-heading"><h3>Patient information</h3><p>Fields marked * are required. Email and phone must be unique.</p></div>
-            <div className="reception-patient-fields">
-              <label>Full name *<input required minLength="2" maxLength="120" value={receptionPatientForm.name} onChange={e => setReceptionPatientForm({ ...receptionPatientForm, name: e.target.value })} placeholder="Enter patient name" /></label>
-              <label>Email address *<input type="email" required value={receptionPatientForm.email} onChange={e => setReceptionPatientForm({ ...receptionPatientForm, email: e.target.value })} placeholder="patient@example.com" /></label>
-              <label>Temporary login password *<input type="password" required minLength="8" maxLength="128" autoComplete="new-password" value={receptionPatientForm.password} onChange={e => setReceptionPatientForm({ ...receptionPatientForm, password: e.target.value })} placeholder="At least 8 characters" /></label>
-              <label>Phone number *<input type="tel" required inputMode="numeric" maxLength="10" value={receptionPatientForm.phone} onChange={e => setReceptionPatientForm({ ...receptionPatientForm, phone: normalizePhone(e.target.value) })} placeholder="10-digit mobile number" /></label>
-              <label>Date of birth<input type="date" value={receptionPatientForm.date_of_birth} onChange={e => setReceptionPatientForm({ ...receptionPatientForm, date_of_birth: e.target.value })} /></label>
-              <label>Gender<select value={receptionPatientForm.gender} onChange={e => setReceptionPatientForm({ ...receptionPatientForm, gender: e.target.value })}><option value="">Select gender</option><option>Male</option><option>Female</option><option>Other</option><option>Prefer not to say</option></select></label>
-              <label>Blood group<select value={receptionPatientForm.blood_group} onChange={e => setReceptionPatientForm({ ...receptionPatientForm, blood_group: e.target.value })}><option value="">Select blood group</option>{["A+","A-","B+","B-","AB+","AB-","O+","O-"].map(group => <option key={group}>{group}</option>)}</select></label>
-              <label className="reception-patient-address">Address<textarea rows="3" value={receptionPatientForm.address} onChange={e => setReceptionPatientForm({ ...receptionPatientForm, address: e.target.value })} placeholder="Enter patient address" /></label>
-            </div>
-            <div className="reception-patient-form-actions"><button type="submit" className="user-primary-button" disabled={receptionPatientSaving}>{receptionPatientSaving ? "Registering..." : "Register Patient"}</button><button type="button" className="user-secondary-button" disabled={receptionPatientSaving} onClick={() => { setReceptionPatientForm({ name: "", email: "", password: "", phone: "", date_of_birth: "", gender: "", blood_group: "", address: "" }); setReceptionPatientError(""); setReceptionPatientMessage(""); }}>Clear Form</button></div>
-          </form>
-          <section className="reception-patient-list"><div className="section-heading"><div><h3>Recently registered patients</h3><p className="dashboard-subtitle">Live records returned by the database. OP numbers are assigned when appointments are booked.</p></div><button type="button" className="user-refresh-button" onClick={() => loadReceptionPatients("")} disabled={receptionPatientLoading}>↻ Refresh</button></div>
-            <div className="reception-patient-table-wrap"><table><thead><tr><th>PATIENT ID</th><th>NAME</th><th>PHONE</th><th>EMAIL</th><th>DATE OF BIRTH</th></tr></thead><tbody>{receptionPatientLoading ? <tr><td colSpan="5">Loading patient records...</td></tr> : receptionPatients.length === 0 ? <tr><td colSpan="5"><div className="reception-patient-empty"><strong>No patient records found</strong><p>No records are currently returned by the database.</p></div></td></tr> : receptionPatients.slice(0,8).map(patient => <tr key={patient.patient_id}><td>#{patient.patient_id}</td><td><strong>{patient.name}</strong></td><td>{patient.phone || "—"}</td><td>{patient.email}</td><td>{patient.date_of_birth || "—"}</td></tr>)}</tbody></table></div>
-          </section>
+          {receptionPatientMessage && <div className="user-alert user-alert-success" role="status">{receptionPatientMessage}</div>}
+          {receptionRegisterMode === "old" ? (
+            <section className="reception-patient-list">
+              <div className="section-heading"><div><h3>Search existing patient</h3><p className="dashboard-subtitle">Search by patient name or mobile number, then select the correct patient to continue.</p></div></div>
+              <form className="reception-patient-search" onSubmit={e => {e.preventDefault();loadReceptionPatients(receptionPatientSearch);}}>
+                <input type="search" value={receptionPatientSearch} onChange={e => setReceptionPatientSearch(e.target.value)} placeholder="Enter patient name or phone number" />
+                <button className="user-primary-button" type="submit" disabled={receptionPatientLoading}>Search</button>
+                <button className="user-secondary-button" type="button" onClick={() => {setReceptionPatientSearch("");loadReceptionPatients("");}}>Clear</button>
+              </form>
+              <div className="reception-patient-table-wrap"><table><thead><tr><th>PATIENT ID</th><th>NAME</th><th>PHONE</th><th>EMAIL</th><th>ACTION</th></tr></thead><tbody>
+                {receptionPatientLoading ? <tr><td colSpan="5">Searching patients...</td></tr> : receptionPatients.length === 0 ? <tr><td colSpan="5"><div className="reception-patient-empty"><strong>No matching patient found</strong><p>Check the name or phone number, or choose New Patient.</p></div></td></tr> : receptionPatients.map(patient => <tr key={patient.patient_id}><td>#{patient.patient_id}</td><td><strong>{patient.name}</strong></td><td>{patient.phone || "—"}</td><td>{patient.email || "—"}</td><td><button type="button" className="user-primary-button" onClick={() => chooseReceptionPatientForBooking(patient)}>Select & Book</button></td></tr>)}
+              </tbody></table></div>
+            </section>
+          ) : (
+            <form className="reception-patient-form" onSubmit={submitReceptionPatient} autoComplete="off">
+              <div className="reception-patient-form-heading"><h3>New patient information</h3><p>Register the patient first. After successful registration, the Book Appointment page opens automatically.</p></div>
+              <div className="reception-patient-fields">
+                <label>Full name *<input required minLength="2" maxLength="120" value={receptionPatientForm.name} onChange={e => setReceptionPatientForm({ ...receptionPatientForm, name: e.target.value })} placeholder="Enter patient name" /></label>
+                <label>Email address *<input type="email" required value={receptionPatientForm.email} onChange={e => setReceptionPatientForm({ ...receptionPatientForm, email: e.target.value })} placeholder="patient@example.com" /></label>
+                <label>Temporary login password *<input type="password" required minLength="8" maxLength="128" autoComplete="new-password" value={receptionPatientForm.password} onChange={e => setReceptionPatientForm({ ...receptionPatientForm, password: e.target.value })} placeholder="At least 8 characters" /></label>
+                <label>Phone number *<input type="tel" required inputMode="numeric" maxLength="10" value={receptionPatientForm.phone} onChange={e => setReceptionPatientForm({ ...receptionPatientForm, phone: normalizePhone(e.target.value) })} placeholder="10-digit mobile number" /></label>
+                <label>Date of birth<input type="date" value={receptionPatientForm.date_of_birth} onChange={e => setReceptionPatientForm({ ...receptionPatientForm, date_of_birth: e.target.value })} /></label>
+                <label>Gender<select value={receptionPatientForm.gender} onChange={e => setReceptionPatientForm({ ...receptionPatientForm, gender: e.target.value })}><option value="">Select gender</option><option>Male</option><option>Female</option><option>Other</option><option>Prefer not to say</option></select></label>
+                <label>Blood group<select value={receptionPatientForm.blood_group} onChange={e => setReceptionPatientForm({ ...receptionPatientForm, blood_group: e.target.value })}><option value="">Select blood group</option>{["A+","A-","B+","B-","AB+","AB-","O+","O-"].map(group => <option key={group}>{group}</option>)}</select></label>
+                <label className="reception-patient-address">Address<textarea rows="3" value={receptionPatientForm.address} onChange={e => setReceptionPatientForm({ ...receptionPatientForm, address: e.target.value })} placeholder="Enter patient address" /></label>
+              </div>
+              <div className="reception-patient-form-actions"><button type="submit" className="user-primary-button" disabled={receptionPatientSaving}>{receptionPatientSaving ? "Registering..." : "Register & Continue to Booking"}</button><button type="button" className="user-secondary-button" disabled={receptionPatientSaving} onClick={() => {setReceptionPatientForm({name:"",email:"",password:"",phone:"",date_of_birth:"",gender:"",blood_group:"",address:""});setReceptionPatientError("");setReceptionPatientMessage("");}}>Clear Form</button></div>
+            </form>
+          )}
         </div>
       );
     }
@@ -3261,7 +3426,11 @@ function App() {
       </nav>
 
       <main className="main">
-        {dashboard ? renderDashboard() : !selectedRole ? (
+        {authInitializing ? (
+          <section className="login-section">
+            <div className="login-card"><p>Checking your secure session...</p></div>
+          </section>
+        ) : dashboard ? renderDashboard() : !selectedRole ? (
           <>
             <section className="hero">
               <div className="hero-content">
